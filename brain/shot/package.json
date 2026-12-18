@@ -1,0 +1,7 @@
+{
+  "name": "agents-shot",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Takes two pictures of a web page (first screen + whole page) for the Agents app. Run via shot.sh.",
+  "main": "main.js"
+}

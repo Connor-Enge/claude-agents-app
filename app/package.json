@@ -1,0 +1,16 @@
+{
+  "name": "vibe-agents",
+  "productName": "Agents",
+  "version": "1.0.0",
+  "description": "Desktop app for the vibe agents page",
+  "main": "main.js",
+  "private": true,
+  "scripts": {
+    "start": "env -u ELECTRON_RUN_AS_NODE electron .",
+    "build": "./build.sh"
+  },
+  "devDependencies": {
+    "@electron/packager": "20.3.0",
+    "electron": "45.4.1"
+  }
+}

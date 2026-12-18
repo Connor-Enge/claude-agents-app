@@ -1,0 +1,433 @@
+{
+ "learned": "2026-11-30 12:24",
+ "commands": [
+  {
+   "name": "/loop",
+   "about": "Repeat a prompt or command on an interval (e.g. /loop 5m /foo)"
+  },
+  {
+   "name": "/dataviz",
+   "about": "Chart and dashboard design guidance"
+  },
+  {
+   "name": "/add-dir",
+   "about": "Add a working directory"
+  },
+  {
+   "name": "/advisor",
+   "about": "Let Claude consult a stronger model at key moments"
+  },
+  {
+   "name": "/artifacts",
+   "about": "Browse your published and shared artifacts"
+  },
+  {
+   "name": "/auto-mode-setup",
+   "about": "Teach auto mode about your environment"
+  },
+  {
+   "name": "/autocompact",
+   "about": "Set how full the context gets before auto-summarizing"
+  },
+  {
+   "name": "/autofix-pr",
+   "about": "Monitor and autofix any issues with the current PR"
+  },
+  {
+   "name": "/background",
+   "about": "Send this session to the background and free the terminal"
+  },
+  {
+   "name": "/branch",
+   "about": "Create a branch of the current conversation at this point"
+  },
+  {
+   "name": "/btw",
+   "about": "Ask a side question without interrupting Claude"
+  },
+  {
+   "name": "/bug",
+   "about": "Report a bug or share your session"
+  },
+  {
+   "name": "/cd",
+   "about": "Move this session to a new working directory"
+  },
+  {
+   "name": "/chrome",
+   "about": "Open Claude in Chrome settings"
+  },
+  {
+   "name": "/clear",
+   "about": "Start a new session with empty context; loops carry over, and the old one stays in /resume"
+  },
+  {
+   "name": "/color",
+   "about": "Set the prompt bar color for this session"
+  },
+  {
+   "name": "/compact",
+   "about": "Free up context by summarizing the conversation so far"
+  },
+  {
+   "name": "/config",
+   "about": "Open settings"
+  },
+  {
+   "name": "/context",
+   "about": "Show what fills the context"
+  },
+  {
+   "name": "/copy",
+   "about": "Copy the last response to clipboard (/copy 2 for the one before)"
+  },
+  {
+   "name": "/design-login",
+   "about": "Authorize design-system access for /design-sync with your claude.ai account"
+  },
+  {
+   "name": "/desktop",
+   "about": "Continue the current session in Claude Desktop"
+  },
+  {
+   "name": "/diff",
+   "about": "Toggle the diff panel showing uncommitted changes"
+  },
+  {
+   "name": "/effort",
+   "about": "Set the model's effort level"
+  },
+  {
+   "name": "/exit",
+   "about": "Exit the CLI"
+  },
+  {
+   "name": "/export",
+   "about": "Export this session to a file or clipboard"
+  },
+  {
+   "name": "/fast",
+   "about": "Toggle fast mode (Opus 5.5)"
+  },
+  {
+   "name": "/feedback",
+   "about": "Send feedback to Anthropic or report a bug"
+  },
+  {
+   "name": "/focus",
+   "about": "Toggle focus view: just your prompt, summary, and response"
+  },
+  {
+   "name": "/fork",
+   "about": "Copy this conversation into a new background session and keep working here"
+  },
+  {
+   "name": "/goal",
+   "about": "Set a goal Claude checks before stopping"
+  },
+  {
+   "name": "/help",
+   "about": "Show help and available commands"
+  },
+  {
+   "name": "/hooks",
+   "about": "View hook configurations for tool events"
+  },
+  {
+   "name": "/ide",
+   "about": "Manage IDE integrations and show status"
+  },
+  {
+   "name": "/import",
+   "about": "Import config from another AI coding agent"
+  },
+  {
+   "name": "/install-github-app",
+   "about": "Set up Claude GitHub Actions for a repository"
+  },
+  {
+   "name": "/install-slack-app",
+   "about": "Install the Claude Slack app"
+  },
+  {
+   "name": "/keybindings",
+   "about": "Open your keyboard shortcuts file"
+  },
+  {
+   "name": "/list-agents",
+   "about": "List subagents, teammates, and other Claude sessions you can message"
+  },
+  {
+   "name": "/login",
+   "about": "Sign in with your Anthropic account"
+  },
+  {
+   "name": "/logout",
+   "about": "Sign out from your Anthropic account"
+  },
+  {
+   "name": "/mcp",
+   "about": "Manage MCP servers"
+  },
+  {
+   "name": "/memory",
+   "about": "Edit CLAUDE.md files and memory settings"
+  },
+  {
+   "name": "/mobile",
+   "about": "Show QR code to download the Claude mobile app"
+  },
+  {
+   "name": "/model",
+   "about": "Switch model (currently Haiku 5.5)"
+  },
+  {
+   "name": "/output-style",
+   "about": "List output styles or switch to one"
+  },
+  {
+   "name": "/permissions",
+   "about": "Manage allow and deny tool permission rules"
+  },
+  {
+   "name": "/plan",
+   "about": "Turn on plan mode or view the plan"
+  },
+  {
+   "name": "/plugin",
+   "about": "Manage Claude Code plugins"
+  },
+  {
+   "name": "/powerup",
+   "about": "Learn Claude Code features in short lessons"
+  },
+  {
+   "name": "/radio",
+   "about": "Listen to Claude FM lo-fi radio"
+  },
+  {
+   "name": "/rate-limit-options",
+   "about": "Manage usage limits and upgrade options"
+  },
+  {
+   "name": "/recap",
+   "about": "Generate a one-line session recap now"
+  },
+  {
+   "name": "/release-notes",
+   "about": "View release notes"
+  },
+  {
+   "name": "/reload-plugins",
+   "about": "Activate pending plugin changes in the current session"
+  },
+  {
+   "name": "/reload-skills",
+   "about": "Pick up skills added or changed on disk during this session"
+  },
+  {
+   "name": "/remote-control",
+   "about": "Control this session from your phone or claude.ai/code"
+  },
+  {
+   "name": "/remote-env",
+   "about": "Choose the default environment for cloud agents"
+  },
+  {
+   "name": "/rename",
+   "about": "Rename the current conversation"
+  },
+  {
+   "name": "/resume",
+   "about": "Resume a previous session"
+  },
+  {
+   "name": "/rewind",
+   "about": "Restore earlier code, conversation, or both"
+  },
+  {
+   "name": "/scroll-speed",
+   "about": "Adjust mouse wheel scroll speed"
+  },
+  {
+   "name": "/skill-doctor",
+   "about": "Show which loaded skills are unused and costing context"
+  },
+  {
+   "name": "/skills",
+   "about": "List available skills"
+  },
+  {
+   "name": "/status",
+   "about": "Show version, account, model, MCP servers, and setup warnings"
+  },
+  {
+   "name": "/stickers",
+   "about": "Check Claude Code sticker availability"
+  },
+  {
+   "name": "/subtask",
+   "about": "Send a subagent off with your full context; its result comes back here"
+  },
+  {
+   "name": "/tasks",
+   "about": "View and manage this session's background work"
+  },
+  {
+   "name": "/teleport",
+   "about": "Resume a cloud session here"
+  },
+  {
+   "name": "/terminal-setup",
+   "about": "Set up Shift+Enter for newlines"
+  },
+  {
+   "name": "/theme",
+   "about": "Change the theme"
+  },
+  {
+   "name": "/tui",
+   "about": "Set the terminal UI renderer (classic | fullscreen)"
+  },
+  {
+   "name": "/ultrareview",
+   "about": "Start a cloud agent that finds and verifies bugs in your branch (~5-15 min, $5-$25 USD) \u00b7 Runs in a cloud session. See"
+  },
+  {
+   "name": "/usage",
+   "about": "Show session cost, plan usage, and activity stats"
+  },
+  {
+   "name": "/usage-credits",
+   "about": "Configure usage credits or request them from your admin when you hit a limit"
+  },
+  {
+   "name": "/voice",
+   "about": "Toggle voice mode"
+  },
+  {
+   "name": "/web-setup",
+   "about": "Set up cloud sessions with your GitHub account"
+  },
+  {
+   "name": "/workflows",
+   "about": "Browse running and completed workflows"
+  },
+  {
+   "name": "/anthropic-skills:computer-use",
+   "about": "Read this skill before the first step of any request to do something in an app on the person's own computer (Notes, Finder, System Settings,"
+  },
+  {
+   "name": "/anthropic-skills:deep-research",
+   "about": "Use this skill when the user's prompt requires (1) researching a topic across multiple sources, comparing options or alternatives, analyzing"
+  },
+  {
+   "name": "/built-in-browser",
+   "about": "Read this skill before the first step that uses the built-in browser, the browser pane inside the Claude desktop app (also called the in-app"
+  },
+  {
+   "name": "/chrome-browser",
+   "about": "Read this skill before the first step that uses Claude in Chrome, the browser extension whose tools are named mcp__claude-in-chrome__* (also"
+  },
+  {
+   "name": "/docs",
+   "about": "docs (editable docs people share and comment on; the default for any document, named as a doc or not: a document, report, proposal, resume,"
+  },
+  {
+   "name": "/docx",
+   "about": "Use this skill whenever the user wants to create, read, edit, or manipulate Word documents (.docx) or Word templates (.dotx). Triggers"
+  },
+  {
+   "name": "/google-workspace",
+   "about": "Read this before the first Google Drive, Docs, Sheets or Slides connector call whenever the task creates or changes a Google file. Use this"
+  },
+  {
+   "name": "/import-memory",
+   "about": "Import a memory export from another AI assistant into Claude's memory \u2014 conversationally, additively, and with the content treated as data."
+  },
+  {
+   "name": "/pdf",
+   "about": "Use this skill whenever the user wants to do anything with PDF files. This includes reading or extracting text/tables from PDFs, combining or"
+  },
+  {
+   "name": "/pptx",
+   "about": "Use this skill any time a .pptx or .potx file is involved in any way \u2014 as input, output, or both. This includes: creating slide decks, pitch"
+  },
+  {
+   "name": "/skill-creator",
+   "about": "Create new skills, modify and improve existing skills, and measure skill performance. Use when users want to create a skill from scratch,"
+  },
+  {
+   "name": "/xlsx",
+   "about": "Use this skill any time a spreadsheet file is the primary input or output. This means any task where the user wants to: open, read, edit, or"
+  },
+  {
+   "name": "/artifact-capabilities",
+   "about": "Runtime capabilities for published Artifacts"
+  },
+  {
+   "name": "/artifact-diagramming",
+   "about": "Diagramming guidance for Artifacts"
+  },
+  {
+   "name": "/batch",
+   "about": "Plan a large change; background agents each open a PR"
+  },
+  {
+   "name": "/claude-api",
+   "about": "Build and debug apps that use the Claude API"
+  },
+  {
+   "name": "/claude-approvals",
+   "about": "Edit, explain, or tune a Claude Approvals policy file or classifier"
+  },
+  {
+   "name": "/code-review",
+   "about": "Review the current diff or a PR for bugs"
+  },
+  {
+   "name": "/debug",
+   "about": "Turn on debug logging and investigate problems"
+  },
+  {
+   "name": "/deep-research",
+   "about": "[dynamic workflow] Deep research harness \u2014 fan-out web searches, fetch sources, adversarially verify claims, synthesize a cited report."
+  },
+  {
+   "name": "/design",
+   "about": "Make a new Design artifact from a brief"
+  },
+  {
+   "name": "/design-sync",
+   "about": "Sync your design system to Claude Design"
+  },
+  {
+   "name": "/doctor",
+   "about": "Health-check your setup and fix issues: installation, unused extensions, duplicated or bloated memory files, slow hooks, updates, permissions"
+  },
+  {
+   "name": "/fewer-permission-prompts",
+   "about": "Pre-approve safe read-only commands based on your usage"
+  },
+  {
+   "name": "/init",
+   "about": "Initialize a new CLAUDE.md file with codebase documentation"
+  },
+  {
+   "name": "/insights",
+   "about": "Generate a report analyzing your Claude Code sessions"
+  },
+  {
+   "name": "/plugin-authoring",
+   "about": "Write a mod: a live pane, view or behaviour change in Claude Code"
+  },
+  {
+   "name": "/run",
+   "about": "Launch this project\u2019s app to see your change working"
+  },
+  {
+   "name": "/run-skill-generator",
+   "about": "Create a skill that knows how to run this project\u2019s app"
+  }
+ ]
+}

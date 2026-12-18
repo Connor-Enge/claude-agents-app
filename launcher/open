@@ -1,0 +1,67 @@
+#!/bin/bash
+# Part of the Agents app. It stands in front of the Mac's own "open" command for anything run from a command line,
+# which is how agents open pages, files and pictures. It only acts while the Agents window is the one in front:
+# the page or file opens at once, as always, and if the app it opens in pulls itself forward (Chrome always does,
+# even when asked to stay behind) the keyboard is handed straight back to the Agents window.
+# What the app opens for him (his own click) and every open made while another window is in front are the Mac's own
+# command, unchanged. AGENTS_OPEN_FRONT=1 always leaves the opened app in front.
+REAL=/usr/bin/open
+AGENTS=com.agentsapp.agents
+
+if [ ! -x "$REAL" ]; then      # not a Mac: hand over to whichever "open" comes next, or say there is none
+  for d in $(printf '%s' "$PATH" | tr ':' '\n'); do
+    [ -x "$d/open" ] && [ ! "$d/open" -ef "$0" ] && exec "$d/open" "$@"
+  done
+  echo "open: command not found" >&2
+  exit 127
+fi
+
+front() {       # the app in front, in lower case. A test names it instead (or names a file that holds it).
+  if [ -n "${AGENTS_OPEN_TEST+x}" ]; then
+    if [ -f "$AGENTS_OPEN_TEST" ]; then cat "$AGENTS_OPEN_TEST"; else printf '%s' "$AGENTS_OPEN_TEST"; fi
+  else
+    /usr/bin/lsappinfo info -only bundleid "$(/usr/bin/lsappinfo front 2>/dev/null)" 2>/dev/null
+  fi | tr 'A-Z' 'a-z'
+}
+
+really() {      # the Mac's own command. A test opens nothing: it records what would have run.
+  if [ -n "${AGENTS_OPEN_TEST+x}" ]; then
+    if [ -n "${AGENTS_OPEN_TEST_LOG-}" ]; then (IFS=$'\t'; printf '%s\n' "$REAL${*:+$IFS$*}" >> "$AGENTS_OPEN_TEST_LOG")
+    else printf '%s\n' "$REAL" "$@"; fi
+    return 0
+  fi
+  "$REAL" "$@"
+}
+
+if [ "${1-}" = "--agents-hand-back" ]; then
+  # Runs in the background for about one second after an open. An app that pulls itself forward does it within
+  # a fraction of a second; a longer watch would also catch him clicking over to look, and pull him back.
+  looks="${AGENTS_OPEN_LOOKS:-14}"; handed=0
+  while [ "$looks" -gt 0 ]; do
+    case "$(front)" in
+      *"$AGENTS"*|"") ;;
+      *)
+        really -b "$AGENTS"                               # bring the Agents window back in front
+        handed=$((handed + 1))
+        [ "$handed" -ge 2 ] && exit 0
+        sleep 0.2
+        [ "$looks" -gt 5 ] && looks=5 ;;                  # then a short further watch, in case it grabs once more
+    esac
+    looks=$((looks - 1))
+    sleep 0.03
+  done
+  exit 0
+fi
+
+if [ -z "${AGENTS_OPEN_FRONT-}" ]; then
+  case "$(front)" in *"$AGENTS"*)
+    case "$(ps -o command= -p "$PPID" 2>/dev/null)" in
+      */.local/bin/vibe*|*dashboard.py*) ;;               # the app opening something he clicked: in front, as always
+      *)
+        (nohup /bin/bash "$0" --agents-hand-back < /dev/null > /dev/null 2>&1 &)
+        set -- -g "$@" ;;
+    esac ;;
+  esac
+fi
+if [ -n "${AGENTS_OPEN_TEST+x}" ]; then really "$@"; exit 0; fi
+exec "$REAL" "$@"

@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="vibe-token" content="__TOKEN__">
+<meta name="vibe-ftoken" content="__FTOKEN__">
+<title>Agents</title>
+<link rel="icon" id="favicon" href="data:,">
+<link rel="stylesheet" href="/vendor/xterm.css">
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand">
+    <span class="mark" aria-hidden="true"></span>
+    <h1>Agents</h1>
+  </div>
+  <nav class="views" aria-label="Views">
+    <button data-view="desk" title="The manager: what it handled for you, and what needs you">Manager</button>
+    <button data-view="focus" title="One agent at a time (⌘1)">Focus</button>
+    <button data-view="wall" title="Every agent's screen at once (⌘2)">Wall</button>
+    <button data-view="history" title="Find and reopen past conversations (⌘3)">History</button>
+  </nav>
+  <button id="palette-open" class="search" title="Search and commands (⌘K)">
+    <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5 14 14"/></svg>
+    <span>Search agents and past conversations</span>
+    <kbd>⌘K</kbd>
+  </button>
+  <div class="top-actions">
+    <p id="day" class="day"></p>
+    <button id="ideas-open" class="btn warn" title="Messages suggested for your agents, waiting for your yes" hidden></button>
+    <button id="mgr-open" class="btn quiet" hidden>Manager</button>
+    <button id="prefs-open" class="btn quiet" title="Settings: sending, quick replies, alerts, and how everything looks">Settings<span id="health-dot" class="hdot" hidden></span></button>
+    <button id="new" class="btn primary" title="Start a new agent (⌘N)">New agent</button>
+  </div>
+</header>
+<div id="offline" class="offline" hidden>Reconnecting to the agents server…</div>
+
+<main id="focus" class="view focus">
+  <aside class="rail" aria-label="Agents">
+    <div id="hero" class="hero"></div>
+    <div id="rail" class="rows"></div>
+  </aside>
+  <section id="stage" class="stage" aria-live="polite"></section>
+  <div id="splitter" class="splitter" title="Drag to resize. Double-click to reset."></div>
+  <aside id="inspector" class="inspector" aria-label="What this agent made"></aside>
+</main>
+<main id="desk" class="view desk" hidden></main>
+<main id="wall" class="view wall" hidden></main>
+<main id="history" class="view history" hidden></main>
+
+<div id="sheet" class="sheet" hidden></div>
+
+<dialog id="palette" class="palette">
+  <input id="palette-input" placeholder="Type an agent, an action, a folder, or words from a past conversation" autocomplete="off" spellcheck="false">
+  <div id="palette-list" class="palette-list" role="listbox"></div>
+  <div class="palette-foot"><span><kbd>↑</kbd><kbd>↓</kbd> move</span><span><kbd>↵</kbd> choose</span><span><kbd>esc</kbd> close</span></div>
+</dialog>
+
+<dialog id="new-dialog" class="modal starters">
+  <div id="start-list" class="start-list"></div>
+  <form id="new-form">
+    <h2 id="start-title"></h2>
+    <div id="start-fields" class="start-fields"></div>
+    <div id="blank-fields" class="start-fields">
+      <label for="new-task">What is it working on?</label>
+      <input id="new-task" maxlength="120" placeholder="A short label, e.g. deals page filters" autocomplete="off">
+    </div>
+    <div id="account-fields" class="start-fields" hidden>
+      <label for="new-account">Which plan should it run on?</label>
+      <select id="new-account"></select>
+    </div>
+    <div id="folder-fields" class="start-fields">
+      <label for="new-filter">Where should it work?</label>
+      <input id="new-filter" placeholder="Type to filter folders" autocomplete="off">
+      <div id="new-folders" class="folders" role="listbox"></div>
+    </div>
+    <label class="sw code-pick" id="code-fields"><input type="checkbox" id="new-code"><span><b>Code Mode</b><small>Experimental. It writes short scripts that run several steps at once. Picked now: it can't be switched once the agent is running. The first time, its terminal asks you to confirm.</small></span></label>
+    <input id="start-pick" type="file" multiple hidden>
+    <p id="start-error" class="start-error" role="alert"></p>
+    <div class="modal-actions">
+      <button type="button" id="new-cancel" class="btn quiet">Cancel</button>
+      <button type="submit" id="new-start" class="btn primary">Start agent</button>
+    </div>
+  </form>
+</dialog>
+<dialog id="brief" class="modal brief"></dialog>
+<dialog id="conv" class="modal conv">
+  <div class="conv-in">
+    <div class="conv-side">
+      <h2>Conversation view</h2>
+      <div id="conv-body"></div>
+      <div class="modal-actions">
+        <button type="button" id="conv-reset" class="btn quiet">Back to the usual</button>
+        <button type="button" id="conv-done" class="btn primary">Done</button>
+      </div>
+    </div>
+    <div class="conv-show">
+      <div id="conv-preview-note" class="kicker"></div>
+      <div id="conv-preview" class="talk"></div>
+    </div>
+  </div>
+</dialog>
+<dialog id="orders" class="modal look">
+  <div class="look-in">
+    <h2>Rules &amp; record</h2>
+    <h3>Standing orders</h3>
+    <p class="conv-hint">Rules in your own words, one per line. The manager follows them on every agent. Whatever these say, it always brings you: anything that leaves this Mac or deletes, design sign-off, product and scope decisions, and anything resting on a meeting or Slack.</p>
+    <textarea id="orders-text" class="idea-text" rows="7" spellcheck="false"></textarea>
+    <div id="orders-more"></div>
+    <div class="modal-actions">
+      <button type="button" id="orders-cancel" class="btn quiet">Cancel</button>
+      <button type="button" id="orders-save" class="btn primary">Save</button>
+    </div>
+  </div>
+</dialog>
+<dialog id="ideas" class="modal look">
+  <div class="look-in">
+    <h2>Suggestions</h2>
+    <div id="ideas-body"></div>
+    <div class="modal-actions"><button type="button" id="ideas-done" class="btn primary">Done</button></div>
+  </div>
+</dialog>
+<dialog id="prefs" class="modal prefs">
+  <nav id="prefs-tabs" class="start-list prefs-tabs" aria-label="Settings"></nav>
+  <div class="look-in prefs-in">
+    <h2 id="prefs-title">Settings</h2>
+    <div id="prefs-body"></div>
+    <div class="modal-actions">
+      <button type="button" id="prefs-reset" class="btn quiet">Back to the usual</button>
+      <button type="button" id="prefs-done" class="btn primary">Done</button>
+    </div>
+  </div>
+</dialog>
+<dialog id="look" class="modal look">
+  <div class="look-in">
+    <h2>Appearance</h2>
+    <div id="look-body"></div>
+    <p class="look-note">To make the whole app bigger or smaller, press ⌘ + or ⌘ −. ⌘ 0 puts it back.</p>
+    <div class="modal-actions">
+      <button type="button" id="look-reset" class="btn quiet">Back to the usual</button>
+      <button type="button" id="look-done" class="btn primary">Done</button>
+    </div>
+  </div>
+</dialog>
+<dialog id="proj" class="modal look proj">
+  <div class="look-in">
+    <div id="proj-body"></div>
+    <div class="modal-actions"><button type="button" id="proj-done" class="btn primary">Done</button></div>
+  </div>
+</dialog>
+<div id="toast" class="toast" role="status"></div>
+<script src="/vendor/xterm.js"></script>
+<script src="/vendor/addon-fit.js"></script>
+<script src="/vendor/addon-web-links.js"></script>
+<script src="/app.js"></script>
+</body>
+</html>

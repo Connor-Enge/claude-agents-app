@@ -1,0 +1,8 @@
+{
+  "workshop": "~/Documents",
+  "models": {
+    "read": "sonnet",
+    "reply": "sonnet",
+    "phone": "sonnet"
+  }
+}

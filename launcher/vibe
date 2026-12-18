@@ -1,0 +1,1307 @@
+#!/usr/bin/env python3
+"""vibe: run and watch many Claude Code agents from Ghostty.
+
+  vibe ui             the visual page: every agent, its latest reply, change, ready check, files
+  vibe                the same list as a board in the terminal
+  vibe new [task]     start a new agent that lives in the page (--in <folder>, --share, --tab for a Ghostty tab)
+  vibe attach [name]  show one of those agents in this terminal as well
+  vibe view           open a text side panel in this tab
+  vibe next           jump to the agent that has been waiting longest
+  vibe files [dir]    browse and preview files
+  vibe pane files     open the file browser beside this agent (or: vibe pane shape)
+  vibe shape [dir]    plain-English size and shape of the current change
+  vibe list           the board as plain text
+  vibe ready-report   record the ready check's result for this commit (JSON on stdin)
+  vibe ready-pass     record a bare pass (--skipped to waive the check)
+
+Agent state comes from the session records Claude Code keeps in
+~/.claude/sessions. That format is internal to Claude Code: if an update
+changes it, agents() is the one place to fix.
+"""
+import hashlib
+import json
+import os
+import re
+import shlex
+import signal
+import subprocess
+import sys
+import textwrap
+import time
+import urllib.request
+from pathlib import Path
+
+HOME = Path.home()
+
+
+def workshop():
+    """The folder agents work in by default: VIBE_HOME, else "workshop" in ~/.claude/vibe/config.json, else ~/Documents."""
+    if os.environ.get("VIBE_HOME"):
+        return Path(os.path.expanduser(os.environ["VIBE_HOME"]))
+    try:
+        w = json.loads((HOME / ".claude/vibe/config.json").read_text()).get("workshop")
+    except (OSError, ValueError, AttributeError):
+        w = None
+    if isinstance(w, str) and w.strip():
+        return Path(os.path.expanduser(w.strip()))
+    return HOME / "Documents"
+
+
+WORKSHOP = workshop()
+SESSIONS = HOME / ".claude/sessions"
+PROJECTS = HOME / ".claude/projects"
+READY = HOME / ".claude/vibe/ready"
+CACHE = Path(os.environ.get("TMPDIR") or "/tmp") / f"vibe-{os.getuid()}"
+ME = os.path.realpath(__file__)
+# Panes started by Ghostty don't get the shell's PATH, so add where our tools live.
+os.environ["PATH"] = os.pathsep.join([str(HOME / ".local/bin"), "/opt/homebrew/bin", "/usr/local/bin",
+                                      os.environ.get("PATH", "")])
+PR_TTL = 120  # seconds a cached PR status stays fresh
+UI_PORT = 4777  # the visual page (vibe ui)
+# The page's own desktop app (built from ~/.claude/vibe/app with build.sh). "" when it isn't installed,
+# and the page then opens in a Chrome app window as before.
+AGENTS_APP = next((p for p in ("/Applications/Agents.app", str(HOME / "Applications/Agents.app")) if os.path.isdir(p)), "")
+# Agents started by vibe run in their own tmux server, which keeps their terminals
+# alive and lets the page (and any terminal) attach to them.
+# VIBE_TMUX_SOCKET names another tmux server (a test copy uses its own, so it never touches the live agents).
+TMUX = ["tmux", "-L", os.environ.get("VIBE_TMUX_SOCKET") or "vibe", "-f", str(HOME / ".claude/vibe/tmux.conf")]
+
+DIM, BOLD, YEL, BLU, GRN, RED, OFF = (f"\033[{c}m" for c in ("2", "1", "33", "34", "32", "31", "0"))
+
+# Claude Code session status -> (group, label). Anything unknown is treated as
+# waiting, because an unrecognised state most likely means a prompt is open.
+STATES = {
+    "idle": ("waiting", "waiting for you"),
+    "busy": ("working", "working"),
+    # Its turn is over and its prompt is free, but something it started (a local server, a build) is still
+    # running in the background. That is "waiting", not "working": it can sit like this for hours.
+    "shell": ("waiting", "waiting for you"),
+}
+
+
+def run(cmd, cwd=None, timeout=15):
+    """stdout of a command, or "" if it failed."""
+    try:
+        p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return p.stdout.strip() if p.returncode == 0 else ""
+
+
+def osa(script, *args):
+    return run(["osascript", "-e", script, *args], timeout=10)
+
+
+def compat():
+    """~/.claude/vibe/platform_compat.py (what differs on Windows/WSL and Linux), or None if it isn't installed."""
+    global _compat
+    if _compat is None:
+        try:
+            import importlib.util
+            spec = importlib.util.spec_from_file_location("platform_compat", HOME / ".claude/vibe/platform_compat.py")
+            _compat = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(_compat)
+        except (OSError, ImportError, AttributeError):
+            _compat = False
+    return _compat or None
+
+
+_compat = None
+
+
+# ---------------------------------------------------------------- terminals
+
+# `character id 9` rather than `tab`: inside a Ghostty tell block, `tab` is a class.
+GHOSTTY_TERMS = """
+if application "Ghostty" is running then
+  tell application "Ghostty"
+    set out to ""
+    repeat with t in terminals
+      set out to out & (tty of t) & (character id 9) & (id of t) & (character id 9) & (name of t) & (character id 10)
+    end repeat
+    return out
+  end tell
+end if
+"""
+
+GHOSTTY_FOCUS = """
+on run argv
+  tell application "Ghostty"
+    focus (first terminal whose id is (item 1 of argv))
+    activate
+  end tell
+end run
+"""
+
+GHOSTTY_NEW_TAB = """
+on run argv
+  tell application "Ghostty"
+    set cfg to new surface configuration
+    set initial working directory of cfg to (item 1 of argv)
+    set initial input of cfg to (item 2 of argv)
+    if (count of windows) > 0 then
+      new tab in front window with configuration cfg
+    else
+      new window with configuration cfg
+    end if
+    activate
+  end tell
+end run
+"""
+
+GHOSTTY_SPLIT = """
+on run argv
+  tell application "Ghostty"
+    set cfg to new surface configuration
+    set initial working directory of cfg to (item 2 of argv)
+    set initial input of cfg to (item 3 of argv)
+    set t to split (first terminal whose id is (item 1 of argv)) direction right with configuration cfg
+    focus t
+    activate
+  end tell
+end run
+"""
+
+GHOSTTY_VIEW = """
+on run argv
+  tell application "Ghostty"
+    set target to first terminal whose id is (item 1 of argv)
+    repeat with w in windows
+      repeat with t in tabs of w
+        if (count of (terminals of t whose id is (item 1 of argv))) > 0 and (count of terminals of t) > 1 then return "exists"
+      end repeat
+    end repeat
+    set cfg to new surface configuration
+    set initial working directory of cfg to (item 2 of argv)
+    set initial input of cfg to (item 3 of argv)
+    set side to split target direction right with configuration cfg
+    return id of side
+  end tell
+end run
+"""
+
+GHOSTTY_ACTION = """
+on run argv
+  tell application "Ghostty" to perform action (item 2 of argv) on (first terminal whose id is (item 1 of argv))
+end run
+"""
+
+TERMINAL_FOCUS = """
+on run argv
+  if application "Terminal" is running then
+    tell application "Terminal"
+      repeat with w in windows
+        repeat with t in tabs of w
+          if tty of t is (item 1 of argv) then
+            set selected of t to true
+            set frontmost of w to true
+            activate
+            return "ok"
+          end if
+        end repeat
+      end repeat
+    end tell
+  end if
+  return ""
+end run
+"""
+
+
+# ------------------------------------------------------------------- agents
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    return True
+
+
+def transcript_lines(session_id, needle, size=600_000, projects=None):
+    """Lines containing `needle` from the tail of a session transcript, newest first.
+    projects: the transcripts folder of another Claude settings folder (default ~/.claude/projects)."""
+    for path in (projects or PROJECTS).glob(f"*/{session_id}.jsonl"):
+        try:
+            with open(path, "rb") as f:
+                f.seek(0, 2)
+                f.seek(max(0, f.tell() - size))
+                data = f.read().decode("utf-8", "replace")
+        except OSError:
+            return []
+        return [ln for ln in reversed(data.splitlines()) if needle in ln]
+    return []
+
+
+def ai_title(session_id, projects=None):
+    """The short title Claude Code gives a conversation, remembered once seen."""
+    cache = CACHE / f"title-{session_id}"
+    for line in transcript_lines(session_id, '"type":"ai-title"', projects=projects):
+        try:
+            title = json.loads(line).get("aiTitle") or ""
+        except ValueError:
+            continue
+        if title:
+            cache.write_text(title)
+            return title
+    try:
+        return cache.read_text()
+    except OSError:
+        return ""
+
+
+def last_said(session_id):
+    # A long run of tool calls can push the last written reply far back, so widen once.
+    for size in (600_000, 8_000_000):
+        for line in transcript_lines(session_id, '"type":"assistant"', size):
+            try:
+                blocks = json.loads(line)["message"]["content"]
+            except (ValueError, KeyError, TypeError):
+                continue
+            text = "\n".join(b.get("text", "") for b in blocks
+                             if isinstance(b, dict) and b.get("type") == "text").strip()
+            if text:
+                return text
+    return ""
+
+
+def place(cwd):
+    p = Path(cwd)
+    if p == HOME:
+        return "~"
+    try:
+        rel = p.relative_to(WORKSHOP)
+    except ValueError:
+        return p.name
+    return rel.parts[0] if rel.parts else p.name
+
+
+APPS = {"tmux": "a tmux session", "Apple_Terminal": "Terminal", "iTerm.app": "iTerm", "vscode": "VS Code", "WarpTerminal": "Warp",
+        "ghostty": "Ghostty", "cursor": "Cursor", "zed": "Zed"}
+_app_of = {}
+
+
+def app_of(pid):
+    """Name of the app whose terminal a process runs in, from the TERM_PROGRAM it inherited."""
+    if pid not in _app_of:
+        m = re.search(r"\bTERM_PROGRAM=(\S+)", run(["ps", "eww", "-o", "command=", "-p", str(pid)]))
+        _app_of[pid] = APPS.get(m.group(1), m.group(1)) if m else "another app"
+    return _app_of[pid]
+
+
+def clean_env():
+    """A fresh login environment for agent terminals. Whoever starts the tmux server (often a
+    hook running inside another Claude session) must not leak its own variables into them."""
+    keep = ("HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "SSH_AUTH_SOCK",
+            "__CF_USER_TEXT_ENCODING")
+    env = {k: os.environ[k] for k in keep if k in os.environ}
+    env.setdefault("LANG", "en_US.UTF-8")
+    env.update(PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin", TERM="xterm-256color")
+    return env
+
+
+def tmux(*args):
+    """Output of a tmux command on vibe's own server, or "" (also when no agent has been started yet)."""
+    try:
+        p = subprocess.run(TMUX + list(args), capture_output=True, text=True, timeout=10, env=clean_env())
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return p.stdout.strip() if p.returncode == 0 else ""
+
+
+def tmux_panes():
+    """{tty device: session name} for every agent terminal vibe keeps alive."""
+    return dict(line.split("\t", 1) for line in tmux("list-panes", "-a", "-F", "#{pane_tty}\t#{session_name}").splitlines()
+                if "\t" in line)
+
+
+def tmux_start(label, folder, command):
+    """Start `command` in a new persistent terminal and return its session name ("" if the terminal
+    could not be opened). The terminal closes when the command ends, so a finished agent disappears."""
+    slug = re.sub(r"[^a-z0-9]+", "-", label.lower()).strip("-")[:32] or "agent"
+    taken, name, n = set(tmux("list-sessions", "-F", "#{session_name}").splitlines()), slug, 2
+    for _ in range(6):
+        while name in taken:
+            name, n = f"{slug}-{n}", n + 1
+        try:
+            p = subprocess.run(TMUX + ["new-session", "-d", "-s", name, "-c", folder, "-x", "160", "-y", "48"],
+                               capture_output=True, timeout=15, env=clean_env())
+        except (OSError, subprocess.SubprocessError):
+            return ""
+        if p.returncode == 0:
+            break
+        if b"duplicate session" not in p.stderr:
+            return ""                  # the terminal could not be opened: say so instead of typing into nothing
+        taken.add(name)                # another start took this name a moment ago: use the next one
+    else:
+        return ""
+    tmux("send-keys", "-t", f"={name}:", "-l", "--", f" {command}; exit")
+    tmux("send-keys", "-t", f"={name}:", "Enter")
+    return name
+
+
+def tmux_type(name, text):
+    """Type text into an agent's prompt and press Enter (pasted, so several lines stay one message)."""
+    buf = f"vibe-send-{os.getpid()}-{time.time_ns()}"      # its own buffer: two sends at once must not swap messages
+    try:
+        subprocess.run(TMUX + ["load-buffer", "-b", buf, "-"], input=text, text=True, capture_output=True,
+                       timeout=10, env=clean_env(), check=True)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    tmux("paste-buffer", "-p", "-d", "-b", buf, "-t", f"={name}:")
+    time.sleep(0.3)
+    tmux("send-keys", "-t", f"={name}:", "Enter")
+    return True
+
+
+def ghostty_terms():
+    """{tty device: [terminal id, title]} for every open Ghostty terminal."""
+    terms = {}
+    for line in osa(GHOSTTY_TERMS).splitlines():
+        parts = line.split("\t")
+        if len(parts) == 3:
+            terms[parts[0]] = parts[1:]
+    return terms
+
+
+def locate(pids):
+    """Where each process's terminal is: {pid: (tty device or "", Ghostty [terminal id, title] or None,
+    the tmux session name if it runs in one of vibe's terminals, else "")}. Engine-independent: any
+    agent program running in a terminal can be found this way."""
+    if not pids:
+        return {}
+    ttys = {}
+    for line in run(["ps", "-o", "pid=,tty=", "-p", ",".join(str(p) for p in pids)]).splitlines():
+        pid, _, tty = line.strip().partition(" ")
+        ttys[int(pid)] = tty.strip()
+    terms, panes = ghostty_terms(), tmux_panes()
+    out = {}
+    for pid in pids:
+        tty = ttys.get(pid, "")
+        dev = f"/dev/{tty}" if tty and tty != "??" else ""
+        out[pid] = (dev, terms.get(dev), panes.get(dev, ""))
+    return out
+
+
+def agents(home=None):
+    """Every live Claude Code session, waiting ones first (longest wait on top).
+    home: another Claude settings folder (CLAUDE_CONFIG_DIR) to read instead of ~/.claude."""
+    sessions = Path(home) / "sessions" if home else SESSIONS
+    projects = Path(home) / "projects" if home else None
+    recs = []
+    for f in sessions.glob("*.json"):
+        try:
+            s = json.loads(f.read_text())
+        except (OSError, ValueError):
+            continue
+        if isinstance(s.get("pid"), int) and alive(s["pid"]):
+            recs.append(s)
+    if not recs:
+        return []
+
+    found = locate([s["pid"] for s in recs])
+    now = time.time() * 1000
+    out = []
+    for s in recs:
+        dev, term, pane = found.get(s["pid"], ("", None, ""))
+        group, label = STATES.get(s.get("status"), ("waiting", str(s.get("status") or "unknown")))
+        if pane:
+            where = "this app"
+        elif term:
+            where = "Ghostty"
+        elif s.get("entrypoint") == "claude-vscode":
+            where = "VS Code"
+        else:
+            where = app_of(s["pid"])
+        # A name the user chose wins; otherwise the tab title (minus Claude's
+        # status glyph), then the conversation title, then the generated name.
+        title = s.get("name") if s.get("nameSource") != "derived" else ""
+        if not title and term:
+            title = re.sub(r"^\W+", "", term[1])
+        title = title or ai_title(s.get("sessionId", ""), projects) or s.get("name") or f"session {s['pid']}"
+        out.append({
+            "pid": s["pid"], "sid": s.get("sessionId", ""), "kind": s.get("kind"), "title": title, "group": group, "label": label,
+            "age": now - (s.get("statusUpdatedAt") or s.get("updatedAt") or now),
+            "cwd": s.get("cwd") or "", "dev": dev, "term": term[0] if term else "", "where": where,
+            "tmux": pane,
+            "bg": s.get("status") == "shell",       # finished its turn with a background command still running
+            "bot": str(s.get("entrypoint") or "").startswith("sdk"),     # a scheduled, scripted run, not an agent someone drives
+        })
+    out.sort(key=lambda a: (a["group"] != "waiting", -a["age"]))
+    return out
+
+
+def fmt_age(ms):
+    m = int(ms / 60000)
+    if m < 1:
+        return "now"
+    if m < 60:
+        return f"{m}m"
+    h, m = divmod(m, 60)
+    return f"{h}h{m:02d}" if h < 24 else f"{h // 24}d"
+
+
+# ----------------------------------------------------------------------- PRs
+
+BAD = {"FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE"}
+PENDING = {"PENDING", "QUEUED", "IN_PROGRESS", "EXPECTED", "WAITING", "REQUESTED"}
+
+
+def pr_fetch(d):
+    """{"text", "url"} for the PR on the branch checked out in d (both empty if unknown)."""
+    try:
+        p = subprocess.run(["gh", "pr", "view", "--json", "number,url,state,isDraft,reviewDecision,statusCheckRollup"],
+                           cwd=d, capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return {"text": "", "url": ""}
+    if p.returncode != 0:
+        return {"text": "no PR yet" if "no pull requests found" in p.stderr else "", "url": ""}
+    try:
+        pr = json.loads(p.stdout)
+    except ValueError:
+        return {"text": "", "url": ""}
+    num = f"#{pr.get('number')}"
+    if pr.get("state") in ("MERGED", "CLOSED"):
+        return {"text": f"PR {num} {pr['state'].lower()}", "url": pr.get("url") or ""}
+    bits = [("draft PR " if pr.get("isDraft") else "PR ") + num]
+    checks = [(c.get("conclusion") or c.get("state") or c.get("status") or "").upper()
+              for c in pr.get("statusCheckRollup") or []]
+    if any(c in BAD for c in checks):
+        bits.append("checks failing")
+    elif any(c in PENDING for c in checks):
+        bits.append("checks running")
+    elif checks:
+        bits.append("checks passing")
+    bits.append({"APPROVED": "approved", "CHANGES_REQUESTED": "changes requested",
+                 "REVIEW_REQUIRED": "awaiting review"}.get(pr.get("reviewDecision") or "", ""))
+    return {"text": " · ".join(b for b in bits if b), "url": pr.get("url") or ""}
+
+
+def pr_data(d, wait=False):
+    """Cached {"text", "url"} for the branch checked out in d. Never waits on GitHub unless asked."""
+    if not d or Path(d) == WORKSHOP:  # many agents share the workshop root, so its branch says nothing
+        return {"text": "", "url": ""}
+    branch = run(["git", "-C", d, "branch", "--show-current"])
+    if not branch:
+        return {"text": "", "url": ""}
+    f = CACHE / ("pr-" + hashlib.sha1(f"{d}\0{branch}".encode()).hexdigest()[:16])
+    try:
+        age, data = time.time() - f.stat().st_mtime, json.loads(f.read_text() or "{}")
+    except (OSError, ValueError):
+        age, data = None, {}
+    if age is None or age > PR_TTL:
+        if wait:
+            data = pr_fetch(d)
+            f.write_text(json.dumps(data))
+        else:
+            f.touch()  # marks a refresh as under way so refreshes don't pile up
+            subprocess.Popen([ME, "_pr", d], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             start_new_session=True)
+    return {"text": data.get("text", ""), "url": data.get("url", "")}
+
+
+def pr_info(d, wait=False):
+    return pr_data(d, wait)["text"]
+
+
+def paint_pr(text):
+    if "failing" in text or "changes requested" in text:
+        return RED + text + OFF
+    if "approved" in text or "merged" in text:
+        return GRN + text + OFF
+    return DIM + text + OFF
+
+
+# --------------------------------------------------------------- ready check
+
+def git_root(d):
+    return run(["git", "-C", d, "rev-parse", "--show-toplevel"]) if d and os.path.isdir(d) else ""
+
+
+def ready_file(root):
+    return READY / (hashlib.sha1(root.encode()).hexdigest()[:16] + ".json")
+
+
+def ready_record(root):
+    """The last ready-check record for root, plus "current": is it for the commit checked out now?"""
+    try:
+        rec = json.loads(ready_file(root).read_text())
+    except (OSError, ValueError):
+        return None
+    rec["current"] = rec.get("sha") == run(["git", "-C", root, "rev-parse", "HEAD"])
+    return rec
+
+
+def ready_state(root):
+    """"passed", "skipped" or "" for the commit currently checked out in root."""
+    rec = ready_record(root)
+    if not rec or not rec["current"] or rec.get("ready") is False:
+        return ""
+    return "skipped" if rec.get("skipped") else "passed"
+
+
+def cmd_ready_report():
+    """Record the ready check's full result (JSON on stdin) for the current commit.
+    A report with "ready": true lets `gh pr create` through; one with false keeps holding it."""
+    root = git_root(os.getcwd())
+    if not root:
+        sys.exit("Not inside a git project.")
+    try:
+        rep = json.load(sys.stdin)
+    except ValueError as e:
+        sys.exit(f"The report must be JSON on stdin: {e}")
+    if not isinstance(rep, dict) or not isinstance(rep.get("ready"), bool) or not isinstance(rep.get("steps"), list):
+        sys.exit('The report needs "ready" (true or false) and "steps" (a list).')
+    steps = [{"name": str(st.get("name", "")), "note": str(st.get("note", "")),
+              "status": st.get("status") if st.get("status") in ("pass", "fail", "warn") else "warn"}
+             for st in rep["steps"] if isinstance(st, dict)]
+    if rep["ready"] and any(st["status"] == "fail" for st in steps):
+        sys.exit("A report with a failed step cannot be marked ready.")
+    sha = run(["git", "-C", root, "rev-parse", "HEAD"])
+    branch = run(["git", "-C", root, "branch", "--show-current"]) or "this branch"
+    READY.mkdir(parents=True, exist_ok=True)
+    ready_file(root).write_text(json.dumps({
+        "root": root, "sha": sha, "branch": branch, "at": int(time.time()), "ready": rep["ready"], "skipped": False,
+        "summary": str(rep.get("summary", "")), "shape": str(rep.get("shape", "")), "steps": steps,
+        "fixed": [str(x) for x in rep.get("fixed") or []], "decisions": [str(x) for x in rep.get("decisions") or []],
+        "reviewer": str(rep.get("reviewer", "")),
+    }))
+    print(f"Recorded: ready check {'passed' if rep['ready'] else 'NOT passed'} for {branch} at {sha[:7]}.")
+
+
+def cmd_ready_pass(args):
+    root = git_root(os.getcwd())
+    if not root:
+        sys.exit("Not inside a git project.")
+    sha = run(["git", "-C", root, "rev-parse", "HEAD"])
+    READY.mkdir(parents=True, exist_ok=True)
+    skipped = "--skipped" in args
+    ready_file(root).write_text(json.dumps({"root": root, "sha": sha, "at": int(time.time()), "skipped": skipped}))
+    branch = run(["git", "-C", root, "branch", "--show-current"]) or "this branch"
+    print(f"Recorded: ready check {'waived' if skipped else 'passed'} for {branch} at {sha[:7]}.")
+
+
+def cmd_gate():
+    """PreToolUse hook: hold `gh pr create` until the ready check has passed at this commit.
+    Fails open: any doubt about which repo the PR is for lets the command through."""
+    try:
+        ev = json.load(sys.stdin)
+        cmd = (ev.get("tool_input") or {}).get("command") or ""
+        # Only when `gh pr create` is itself being run (at the start, or after ; && || | ( $( ),
+        # not when the words merely appear inside a message or another program's arguments.
+        if not re.search(r"(?:^|[;&|(\n]|\$\()\s*(?:\w+=\S+\s+)*gh\s+pr\s+create\b", cmd):
+            return
+        cwd = ev.get("cwd") or os.getcwd()
+        targets = [cwd] + [os.path.expanduser(m.strip("'\""))
+                           for m in re.findall(r"""\bcd\s+("[^"]+"|'[^']+'|[^\s;&|]+)""", cmd)]
+        roots = {r for r in (git_root(os.path.join(cwd, t)) for t in targets) if r}
+        if not roots or any(ready_state(r) for r in roots):
+            return
+        if re.search(r"\s(-R|--repo)\b", cmd):  # PR for a repo we can't locate on disk
+            return
+    except Exception:
+        return
+    print(json.dumps({"hookSpecificOutput": {
+        "hookEventName": "PreToolUse",
+        "permissionDecision": "deny",
+        "permissionDecisionReason": (
+            "This branch has not passed the ready check at its current commit. Run the `ready` skill "
+            "first: it gets the branch fit for a reviewer and records the result with `vibe ready-report` "
+            "(run from inside the repo the PR is for). Then create the PR. Only if the owner has said "
+            "in this conversation to skip the check, run `vibe ready-pass --skipped` there instead."),
+    }}))
+
+
+# -------------------------------------------------------------------- shape
+
+GENERATED = re.compile(r"(^|/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|Gemfile\.lock|Cargo\.lock|poetry\.lock)$"
+                       r"|\.snap$|\.min\.(js|css)$")
+OUT_OF_PLACE = re.compile(r"(^|/)\.env(\.|$)|\.log$|(^|/)\.DS_Store$|\.(pem|key|p12)$|(^|/)node_modules/|\.(orig|rej)$")
+TESTS = re.compile(r"(^|/)(tests?|specs?|__tests__|cypress|e2e)/|[._-](test|spec)\.\w+$")
+LEFTOVERS = {
+    "debug output": re.compile(r"console\.(log|debug)\(|\bdebugger\b|binding\.pry|\bbyebug\b"),
+    "TODO/FIXME note": re.compile(r"\b(TODO|FIXME|XXX)\b"),
+}
+
+
+SIZES = {"small": "quick to review", "medium": "a comfortable review",
+         "large": "a reviewer will need real time", "very large": "worth splitting into smaller PRs"}
+
+
+def shape_data(d):
+    """The change in d compared with its base branch, as data. {"note": ...} when there is nothing to measure."""
+    root = git_root(d)
+    if not root:
+        return {"note": "Not a git project, so there is no change to measure."}
+
+    def g(*a):
+        return run(["git", "-C", root, *a])
+
+    base = g("symbolic-ref", "--short", "refs/remotes/origin/HEAD")
+    if not base:
+        base = next((c for c in ("origin/main", "origin/master", "main", "master")
+                     if g("rev-parse", "--verify", "-q", c)), "")
+    mb = g("merge-base", "HEAD", base) if base else ""
+    if not mb:
+        return {"note": "Could not find the main branch to compare against."}
+    branch = g("branch", "--show-current") or "(no branch)"
+    base_name = base.split("/", 1)[-1]
+
+    stats = []  # (lines changed or None for binary, path)
+    for line in g("diff", "--numstat", mb).splitlines():
+        a, r, path = line.split("\t", 2)
+        stats.append((None if a == "-" else int(a) + int(r), path))
+    for path in g("ls-files", "--others", "--exclude-standard").splitlines():
+        try:
+            with open(Path(root) / path, "rb") as f:
+                stats.append((sum(1 for _ in f), path))
+        except OSError:
+            stats.append((None, path))
+    if not stats:
+        return {"note": f"{branch}: no changes compared with {base_name}.", "branch": branch, "base": base_name}
+
+    counted = [(n, p) for n, p in stats if n is not None and not GENERATED.search(p)]
+    lines, files = sum(n for n, _ in counted), len(stats)
+    if lines <= 150 and files <= 8:
+        size = "small"
+    elif lines <= 400 and files <= 20:
+        size = "medium"
+    elif lines <= 800:
+        size = "large"
+    else:
+        size = "very large"
+
+    areas = {}
+    for _, p in stats:
+        parts = p.split("/")
+        key = "/".join(parts[:2]) if len(parts) > 2 else parts[0] if len(parts) > 1 else "(top level)"
+        areas[key] = areas.get(key, 0) + 1
+
+    flags = []
+    dirty = len(g("status", "--porcelain").splitlines())
+    if dirty:
+        flags.append(f"Not committed yet: {dirty} file{'s' * (dirty != 1)}")
+    behind = g("rev-list", "--count", f"HEAD..{base}")
+    if behind and behind != "0":
+        flags.append(f"Behind {base_name} by {behind} commit{'s' * (behind != '1')} (as of the last fetch)")
+    added = [ln[1:] for ln in g("diff", "-U0", mb).splitlines() if ln.startswith("+") and not ln.startswith("+++")]
+    found = [f"{n} {name}{'s' * (n != 1 and not name.endswith('output'))}"
+             for name, rx in LEFTOVERS.items() if (n := sum(1 for ln in added if rx.search(ln)))]
+    if found:
+        flags.append("Possible leftovers: " + ", ".join(found))
+    stray = [p for _, p in stats if OUT_OF_PLACE.search(p)]
+    if stray:
+        flags.append("Rarely belongs in a PR: " + ", ".join(stray[:5]))
+
+    return {
+        "root": root, "branch": branch, "base": base_name, "size": size, "size_text": SIZES[size],
+        "files": files, "lines": lines, "commits": int(g("rev-list", "--count", f"{mb}..HEAD") or 0),
+        "areas": sorted(areas.items(), key=lambda kv: -kv[1]),
+        "biggest": [[p, n] for n, p in sorted(counted, key=lambda t: -t[0])[:5]],
+        "tests": sum(1 for _, p in stats if TESTS.search(p)), "flags": flags, "ready": ready_state(root),
+    }
+
+
+def shape(d, brief=False):
+    """Plain-English lines describing the change in d compared with its base branch."""
+    c = shape_data(d)
+    if "note" in c:
+        return [c["note"]]
+    top = c["areas"]
+    where = " · ".join(f"{k} ({v})" for k, v in top[:6]) + (f" · +{len(top) - 6} more areas" if len(top) > 6 else "")
+    out = [
+        f"{BOLD}{c['branch']}{OFF} compared with {c['base']}",
+        f"Size: {c['size']}, {c['size_text']} ({c['files']} file{'s' * (c['files'] != 1)}, "
+        f"about {c['lines']} changed lines, {c['commits']} commit{'s' * (c['commits'] != 1)})",
+        f"Where: {where}",
+    ]
+    if not brief:
+        out.append("Biggest: " + ", ".join(f"{p} ({n})" for p, n in c["biggest"]))
+    out.append(f"Tests: {c['tests']} test file{'s' * (c['tests'] != 1)} changed" if c["tests"]
+               else f"{YEL}Tests: no test files changed{OFF}")
+    out += [YEL + f + OFF for f in c["flags"]]
+    out.append(f"{GRN}Ready check: {c['ready']} at this commit{OFF}" if c["ready"]
+               else "Ready check: not run since the last change")
+    return out
+
+
+# ----------------------------------------------------------------- commands
+
+def cmd_list(narrow=False):
+    rows = agents()
+    if not rows:
+        print("\t  No agents running. Press ctrl-n to start one.")
+        return
+    for i, a in enumerate(rows, 1):
+        waiting = a["group"] == "waiting"
+        mark = f"{BOLD}{YEL}●{OFF}" if waiting else f"{BLU}◐{OFF}"
+        state = f"{a['label']:<18.18}{fmt_age(a['age']):>5}"
+        state = f"{YEL}{state}{OFF}" if waiting else f"{DIM}{state}{OFF}"
+        if narrow:  # side panel: no room for folder and PR columns
+            age = f"{fmt_age(a['age']):>5}"
+            print(f"{a['pid']}\t{i} {mark} {YEL + age + OFF if waiting else DIM + age + OFF}  {a['title']}")
+            continue
+        pr = pr_info(a["cwd"])
+        print(f"{a['pid']}\t{i:>2}  {mark} {state}  {a['title']:<40.40}  {DIM}{place(a['cwd']):<28.28}{OFF}  {paint_pr(pr)}")
+
+
+def find(pid):
+    return next((a for a in agents() if str(a["pid"]) == str(pid)), None)
+
+
+def cmd_peek(pid):
+    a = find(pid)
+    if not a:
+        print("That agent is no longer running.")
+        return
+    print(f"{BOLD}{a['title']}{OFF}")
+    print(f"{a['label']} ({fmt_age(a['age'])}) · in {a['where']}"
+          + ("" if a["dev"] else " (can't jump to it from here)"))
+    print(f"Folder: {a['cwd'].replace(str(HOME), '~')}")
+    pr = pr_info(a["cwd"])
+    if pr:
+        print(f"PR: {paint_pr(pr)}")
+    said = last_said(a["sid"])
+    if said:
+        print(f"\n{BOLD}Last thing it said{OFF}")
+        shown = said.splitlines()[:14]
+        for line in shown:
+            print(textwrap.fill(line, 100, initial_indent="  ", subsequent_indent="  ") if line.strip() else "")
+        if len(said.splitlines()) > len(shown):
+            print(f"  {DIM}…{OFF}")
+    if git_root(a["cwd"]) and Path(a["cwd"]) != WORKSHOP:
+        print(f"\n{BOLD}Shape of the change{OFF}")
+        for line in shape(a["cwd"], brief=True):
+            print("  " + line)
+
+
+def cmd_jump(pid):
+    a = find(pid) if pid else None
+    if not a:
+        return
+    if a["tmux"]:
+        if AGENTS_APP:
+            app_open()
+        else:
+            osa(CHROME_RAISE, "front") or print(f"\"{a['title']}\" lives in the agents page; open it with `vibe ui`.")
+    elif a["term"]:
+        osa(GHOSTTY_FOCUS, a["term"])
+    elif not (a["dev"] and osa(TERMINAL_FOCUS, a["dev"])):
+        print(f"\"{a['title']}\" runs in {a['where']}; switch to it there.")
+
+
+def cmd_next():
+    try:
+        mine = os.ttyname(0)
+    except OSError:
+        mine = ""
+    for a in agents():
+        if a["group"] == "waiting" and a["dev"] != mine:
+            return cmd_jump(a["pid"])
+    print("No agent is waiting on you.")
+
+
+def pick_folder():
+    rows = [f"{WORKSHOP}\t{WORKSHOP.name}  {DIM}(the whole workshop){OFF}"]
+    try:
+        subs = sorted((p for p in WORKSHOP.iterdir() if p.is_dir() and not p.name.startswith(".")),
+                      key=lambda p: (not (p / ".git").exists(), -p.stat().st_mtime))
+    except OSError:
+        subs = []
+    rows += [f"{p}\t{p.name}" + (f"  {DIM}(code repo){OFF}" if (p / ".git").exists() else "") for p in subs]
+    try:
+        p = subprocess.run(["fzf", "--ansi", "--delimiter=\t", "--with-nth=2..", "--layout=reverse", "--height=60%",
+                            "--prompt=Folder: ", "--header=Where should this agent work? (type to filter)"],
+                           input="\n".join(rows), capture_output=True, text=True)
+    except OSError:
+        return str(WORKSHOP)
+    return p.stdout.split("\t")[0].strip() if p.returncode == 0 else ""
+
+
+def cmd_new(args):
+    share, tab = "--share" in args, "--tab" in args
+    args = [a for a in args if a not in ("--share", "--tab")]
+    folder = ""
+    if "--in" in args:
+        i = args.index("--in")
+        folder = os.path.abspath(os.path.expanduser(args[i + 1])) if i + 1 < len(args) else ""
+        del args[i:i + 2]
+    task = " ".join(args).strip()
+    if not task:
+        if not sys.stdin.isatty():
+            sys.exit("usage: vibe new <task> [--in <folder>] [--share] [--tab]")
+        task = input("Task name (a short label for the tab): ").strip()
+        if not task:
+            return
+    if not folder:
+        folder = pick_folder() if sys.stdin.isatty() else str(WORKSHOP)
+        if not folder:
+            return
+    if not os.path.isdir(folder):
+        sys.exit(f"No such folder: {folder}")
+
+    cmd = f"claude -n {shlex.quote(task)}"
+    if os.environ.get("VIBE_CLAUDE_EXTRA"):         # set by the app: The user's working rules for the new agent
+        cmd += " " + os.environ["VIBE_CLAUDE_EXTRA"]
+    # Two agents in one code repo overwrite each other's work, so the second one
+    # gets its own isolated copy (a git worktree). The workshop root is shared on purpose.
+    crowded = [a for a in agents() if a["cwd"] and Path(a["cwd"]) == Path(folder)]
+    if crowded and not share and Path(folder) != WORKSHOP and (Path(folder) / ".git").exists():
+        slug = re.sub(r"[^a-z0-9]+", "-", task.lower()).strip("-")[:40] or "agent"
+        cmd += f" -w {shlex.quote(slug)}"
+        print(f"\"{crowded[0]['title']}\" is already working in {Path(folder).name}, "
+              f"so this agent gets its own isolated copy (--share to turn that off).")
+    if tab:
+        osa(GHOSTTY_NEW_TAB, folder, cmd + "\n")
+    else:
+        name = tmux_start(task, folder, cmd)
+        if not name:
+            sys.exit(f"Couldn't open a terminal for \"{task}\".")
+        if not sys.stdout.isatty():                      # started by the app: tell it which terminal, so it can watch the start
+            print(f"session: {name}")
+        if sys.stdout.isatty() and sys.stdin.isatty():   # started from a terminal: show it here too
+            print(f"Started \"{task}\" in {place(folder)}. It also appears in the agents page.")
+            os.execvpe(TMUX[0], TMUX + ["attach-session", "-t", f"={name}"], dict(os.environ, TERM="xterm-256color"))
+    print(f"Started \"{task}\" in {place(folder)}.")
+
+
+def cmd_attach(args):
+    """Show an agent that lives in the page in this terminal as well (close the window to leave it running)."""
+    names = tmux("list-sessions", "-F", "#{session_name}").splitlines()
+    if not names:
+        sys.exit("No agents are running in the page yet. Start one with `vibe new`.")
+    name = args[0] if args else names[-1]
+    if name not in names:
+        sys.exit("No such agent. Running: " + ", ".join(names))
+    os.execvpe(TMUX[0], TMUX + ["attach-session", "-t", f"={name}"], dict(os.environ, TERM="xterm-256color"))
+
+
+def cmd_files(args):
+    if args[:1] == ["--agent"]:  # the folder that agent is working in
+        a = find(args[1]) if len(args) > 1 else None
+        d = (work_dir(a) or a["cwd"]) if a else os.getcwd()
+    else:
+        d = os.path.abspath(os.path.expanduser(args[0])) if args else os.getcwd()
+    # Enter on a text file opens a read-only viewer instead of dropping into vi.
+    env = dict(os.environ, EDITOR="bat --paging=always --style=numbers,header")
+    os.execvpe("yazi", ["yazi", d], env)
+
+
+def cmd_pane(args):
+    """Open a side pane (files or shape) to the right of an agent's terminal."""
+    what = args[0] if args else "files"
+    if what not in ("files", "shape"):
+        sys.exit("usage: vibe pane <files|shape> [agent pid]")
+    term, cwd = "", os.getcwd()
+    if len(args) > 1:
+        a = find(args[1])
+        if a:
+            term, cwd = a["term"], a["cwd"] or cwd
+    else:
+        # Our own terminal: by tty when we have one, otherwise (inside Claude's
+        # `!` shell, which has no tty) by finding the agent we are running under.
+        terms = ghostty_terms()
+        for fd in (0, 1, 2):
+            try:
+                term = terms.get(os.ttyname(fd), [""])[0]
+            except OSError:
+                continue
+            if term:
+                break
+        if not term:
+            mine = {a["pid"]: a for a in agents()}
+            pid = os.getpid()
+            while pid > 1 and not term:
+                if pid in mine:
+                    term = mine[pid]["term"]
+                pid = int(run(["ps", "-o", "ppid=", "-p", str(pid)]) or 0)
+    if not term:
+        sys.exit("Side panes need the agent to be running in Ghostty.")
+    # The file browser closes its pane when you quit it; the report stays up to read.
+    osa(GHOSTTY_SPLIT, term, cwd, "vibe files && exit\n" if what == "files" else "vibe shape\n")
+
+
+# ----------------------------------------------------------- the per-tab view
+
+def touched(session_id, limit=8):
+    """Files this agent wrote most recently (newest first), read from its transcript."""
+    seen = []
+    for line in transcript_lines(session_id, '"file_path"', 3_000_000):
+        try:
+            blocks = json.loads(line)["message"]["content"]
+        except (ValueError, KeyError, TypeError):
+            continue
+        for b in blocks if isinstance(blocks, list) else []:
+            if isinstance(b, dict) and b.get("type") == "tool_use" and b.get("name") in ("Edit", "Write", "MultiEdit"):
+                fp = (b.get("input") or {}).get("file_path")
+                if fp and fp not in seen:
+                    seen.append(fp)
+        if len(seen) >= limit:
+            break
+    return seen[:limit]
+
+
+def work_dir(a):
+    """The code repo an agent is working in: where it last wrote a file, else where it
+    was started. None when that is the shared workshop (no single change to describe)."""
+    for d in [os.path.dirname(fp) for fp in touched(a["sid"], 3)] + [a["cwd"]]:
+        root = git_root(d)
+        if root and Path(root) != WORKSHOP:
+            return root
+    return None
+
+
+def tidy(path, base="", width=50):
+    """A path short enough for the side panel: relative, and cut from the left to fit."""
+    if base and path.startswith(base.rstrip("/") + "/"):
+        path = path[len(base.rstrip("/")) + 1:]
+    if path == str(WORKSHOP):
+        return WORKSHOP.name
+    path = path.replace(str(WORKSHOP), "…").replace(str(HOME), "~")
+    return path if len(path) <= width else "…" + path[-(width - 1):]
+
+
+def cmd_detail(pid):
+    """Top of the side panel: this tab's agent, its change, and the files it wrote."""
+    a = find(pid)
+    if not a:
+        print("This agent has ended.")
+        return
+    wd = work_dir(a)
+    width = int(os.environ.get("FZF_PREVIEW_COLUMNS") or 60)  # fzf tells previews how wide they are
+    print(f"{BOLD}{a['title']}{OFF}")
+    print((f"{YEL}● " if a["group"] == "waiting" else f"{BLU}◐ ") + f"{a['label']} · {fmt_age(a['age'])}{OFF}")
+    print(f"{DIM}{tidy(wd or a['cwd'], width=width)}{OFF}")
+    if wd:
+        print(f"\n{BOLD}CHANGE{OFF}")
+        print("\n".join(shape(wd, brief=True)))
+        pr = pr_info(wd)
+        if pr:
+            print(f"PR: {paint_pr(pr)}")
+    files = touched(a["sid"])
+    if files:
+        print(f"\n{BOLD}FILES IT WROTE{OFF}")
+        for fp in files:
+            try:
+                age = fmt_age((time.time() - os.path.getmtime(fp)) * 1000)
+            except OSError:
+                age = "gone"
+            print(f"{DIM}{age:>5}{OFF}  {tidy(fp, wd or a['cwd'], width - 8)}")
+
+
+def cmd_side(pid):
+    """The side panel for one tab. Closes itself when its agent ends."""
+    me = shlex.quote(ME)
+    keys = [x for n in range(1, 10) for x in ("--bind", f"{n}:pos({n})+execute-silent({me} jump {{1}})")]
+    env = dict(os.environ, FZF_DEFAULT_COMMAND=f"{me} list --narrow", FZF_DEFAULT_OPTS="")
+    sys.stdout.write("\033]2;agents\007")  # pane title
+    sys.stdout.flush()
+    fz = subprocess.Popen([
+        "fzf", "--ansi", "--delimiter=\t", "--with-nth=2..", "--disabled", "--no-input", "--no-sort",
+        "--layout=reverse", "--info=hidden", "--cycle", "--pointer=▶",
+        "--header=AGENTS · enter jump · f files",
+        "--preview", f"{me} detail {pid}", "--preview-window=up,66%,wrap,border-bottom",
+        "--bind", f"load:refresh-preview+reload-sync(sleep 5; {me} list --narrow)",
+        "--bind", f"enter:execute-silent({me} jump {{1}})",
+        "--bind", f"double-click:execute-silent({me} jump {{1}})",
+        "--bind", f"f:execute({me} files --agent {pid})",
+        "--bind", "q:abort", "--bind", "esc:ignore", *keys,
+    ], env=env)
+    for sig in (signal.SIGTERM, signal.SIGHUP):  # pane closed: take fzf down with us
+        signal.signal(sig, lambda *_: fz.terminate())
+    while fz.poll() is None:
+        time.sleep(2)
+        if not alive(int(pid)):
+            fz.terminate()
+
+
+def cols(dev):
+    out = run(["stty", "-f", dev, "size"]) if dev else ""
+    return int(out.split()[1]) if out else 0
+
+
+def open_view(pid, cwd=""):
+    """Give an agent's tab its side panel, unless the tab already has panes."""
+    a = find(pid)
+    if not a or not a["term"]:
+        return "not-ghostty"
+    # Ghostty never closes a pane started with a fixed command, so the panel goes in
+    # through the normal shell and replaces it: when the panel exits, the pane closes.
+    side = osa(GHOSTTY_VIEW, a["term"], cwd or a["cwd"] or str(HOME),
+               f" exec {shlex.quote(ME)} side {a['pid']}\n")
+    if not side or side == "exists":
+        return side or "failed"
+    time.sleep(0.5)
+    side_dev = next((dev for dev, t in ghostty_terms().items() if t[0] == side), "")
+    # The split is 50/50; give the agent about two thirds. Ghostty resizes in pixels,
+    # so nudge once to learn pixels per column, then move the rest of the way.
+    theirs = cols(side_dev)
+    want = max(30, min(64, round((cols(a["dev"]) + theirs) * 0.34)))
+    if theirs - want > 2:
+        osa(GHOSTTY_ACTION, a["term"], "resize_split:right,120")
+        time.sleep(0.3)
+        now = cols(side_dev)
+        if theirs > now > want:
+            osa(GHOSTTY_ACTION, a["term"], f"resize_split:right,{int((now - want) * 120 / (theirs - now))}")
+    osa(GHOSTTY_ACTION, side, "goto_split:left")  # hand the keyboard back to the agent
+    return "opened"
+
+
+def own_agent():
+    """The agent in this terminal: by tty, or (inside Claude's own shell and hooks,
+    which may have no tty) by walking up to the Claude process we run under."""
+    rows = agents()
+    for fd in (0, 1, 2):
+        try:
+            dev = os.ttyname(fd)
+        except OSError:
+            continue
+        return next((a for a in rows if a["dev"] == dev), None)
+    by_pid = {a["pid"]: a for a in rows}
+    pid = os.getpid()
+    while pid > 1:
+        if pid in by_pid:
+            return by_pid[pid]
+        pid = int(run(["ps", "-o", "ppid=", "-p", str(pid)]) or 0)
+    return None
+
+
+def cmd_view(args):
+    if "--all" in args:
+        for a in agents():
+            if a["term"]:
+                print(f"{a['title']}: {open_view(a['pid'])}")
+        return
+    a = find(args[0]) if args else own_agent()
+    if not a:
+        sys.exit("No Claude session in this tab. Start `claude` and the view opens by itself.")
+    result = open_view(a["pid"])
+    if result != "opened":
+        print({"exists": "This tab already has panes.",
+               "not-ghostty": "The view needs the agent to be running in Ghostty."}.get(result, "Could not open the view."))
+
+
+# Chrome opens the page's window wherever it likes (behind others, or on another desktop),
+# so bring it forward by name. argv 1 = "front" to also switch to Chrome.
+CHROME_RAISE = """
+on run argv
+  with timeout of 8 seconds
+    tell application "Google Chrome"
+      repeat with w in windows
+        if (title of w) ends with "Agents" then
+          if minimized of w then set minimized of w to false
+          set index of w to 1
+          if (item 1 of argv) is "front" then activate
+          return "raised"
+        end if
+      end repeat
+    end tell
+  end timeout
+  return ""
+end run
+"""
+
+
+def ui_ping():
+    """What the page's server says about itself, or None when it isn't running."""
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{UI_PORT}/api/ping", timeout=1) as r:
+            return json.load(r)
+    except (OSError, ValueError):
+        return None
+
+
+# The Mac's own command, by its full path: what the app opens for him comes to the front. The stand-in next to this
+# launcher (open) is for what agents open while the Agents window is in front; it opens those behind it.
+MAC_OPEN = "/usr/bin/open" if os.path.exists("/usr/bin/open") else "open"
+
+
+def app_open(background=False):
+    """Open the Agents desktop app, or bring its window forward. The app starts the page's server itself.
+    background=True (Claude just started): if the app is already running it looks after its own window,
+    so leave it alone; otherwise start it behind the terminal without taking the keyboard."""
+    binary = AGENTS_APP + "/Contents/MacOS/Agents"
+    if background and run(["pgrep", "-f", binary]):
+        return
+    # Editor shells set ELECTRON_RUN_AS_NODE, and `open` passes it on: the app would start as plain Node and exit.
+    env = {k: v for k, v in os.environ.items() if k != "ELECTRON_RUN_AS_NODE"}
+    cmd = [MAC_OPEN, "-g", "-a", AGENTS_APP, "--args", "--background"] if background else [MAC_OPEN, "-a", AGENTS_APP]
+    try:
+        subprocess.run(cmd, env=env, capture_output=True, timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def ui_open(background=False):
+    """Make sure the page's server is running, then open the page in its own window.
+    background=True (Claude just started): skip if a page is already open, and give focus back to Ghostty."""
+    if AGENTS_APP:
+        return app_open(background)
+    if compat() and compat().open_windows_app(background):     # inside WSL: the Windows app starts the server itself
+        return
+    info = ui_ping()
+    if not info:
+        log = open(HOME / ".claude/vibe/ui-server.log", "a")
+        subprocess.Popen([ME, "serve"], stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+        for _ in range(30):
+            time.sleep(0.2)
+            info = ui_ping()
+            if info:
+                break
+        else:
+            sys.exit("The page's server did not start; see ~/.claude/vibe/ui-server.log")
+    if background and info.get("watching"):
+        return
+    url = f"http://127.0.0.1:{UI_PORT}/"
+    if compat() and not compat().IS_MAC:        # Windows (WSL) or Linux: the default browser
+        compat().open_url(url) or print(f"Open {url} in your browser.")
+        return
+    if not os.path.isdir("/Applications/Google Chrome.app"):
+        run([MAC_OPEN, url])
+        return
+    run([MAC_OPEN, "-na", "Google Chrome", "--args", f"--app={url}"])  # its own window, without browser chrome
+    for _ in range(12):  # the window can be found by its title once the page has loaded
+        time.sleep(0.5)
+        if osa(CHROME_RAISE, "behind" if background else "front"):
+            break
+    if background:      # Claude just started in a terminal: the page is up; hand the keyboard back
+        run([MAC_OPEN, "-a", "Ghostty"])
+
+
+def cmd_serve(args):
+    sys.dont_write_bytecode = True
+    # VIBE_DASHBOARD_DIR: serve a working copy of the page instead of the live one (for testing a new version).
+    sys.path.insert(0, os.environ.get("VIBE_DASHBOARD_DIR") or str(HOME / ".claude/vibe"))
+    import dashboard
+    dashboard.serve(sys.modules[__name__], port=int(args[0]) if args else UI_PORT)
+
+
+def cmd_autoview():
+    """SessionStart hook: when an interactive session starts in a Ghostty tab, make sure the visual page is up."""
+    try:
+        ev = json.load(sys.stdin)
+    except ValueError:
+        ev = {}
+    if ev.get("agent_id") or os.environ.get("TERM_PROGRAM") != "ghostty":
+        return
+    for _ in range(20):  # the session record appears a moment after startup
+        a = own_agent()
+        if a:
+            break
+        time.sleep(0.25)
+    else:
+        return
+    if a["kind"] == "interactive":
+        ui_open(background=True)
+
+
+def cmd_board():
+    me = shlex.quote(ME)
+    keys = [x for n in range(1, 10) for x in ("--bind", f"{n}:pos({n})+execute-silent({me} jump {{1}})")]
+    env = dict(os.environ, FZF_DEFAULT_COMMAND=f"{me} list", FZF_DEFAULT_OPTS="")
+    os.execvpe("fzf", [
+        "fzf", "--ansi", "--delimiter=\t", "--with-nth=2..", "--disabled", "--no-input", "--no-sort",
+        "--layout=reverse", "--info=hidden", "--cycle", "--highlight-line", "--pointer=▶",
+        "--header=  enter or 1-9: jump   f: files   s: shape report   ctrl-n: new agent   q: quit",
+        "--preview", f"{me} peek {{1}}", "--preview-window=down,62%,wrap,border-top",
+        # `load` fires when a listing finishes, so this refreshes the board every few seconds.
+        "--bind", f"load:refresh-preview+reload-sync(sleep 4; {me} list)",
+        "--bind", f"enter:execute-silent({me} jump {{1}})",
+        "--bind", f"f:execute-silent({me} pane files {{1}})",
+        "--bind", f"s:execute-silent({me} pane shape {{1}})",
+        "--bind", f"ctrl-n:execute({me} new)",
+        "--bind", f"ctrl-r:reload-sync({me} list)",
+        "--bind", "q:abort", "--bind", "esc:ignore", *keys,
+    ], env)
+
+
+def cmd_status():
+    """Claude Code status line: task · folder (branch) · PR · model · context used."""
+    try:
+        s = json.load(sys.stdin)
+    except ValueError:
+        return
+    try:    # keep what Claude Code reports about this session (cost, context used, model) for the agents app
+        sid = re.sub(r"[^A-Za-z0-9-]", "", str(s.get("session_id") or ""))
+        if sid:
+            keep = HOME / ".claude/vibe/status"
+            keep.mkdir(parents=True, exist_ok=True)
+            tmp = keep / f".{sid}.{os.getpid()}"
+            tmp.write_text(json.dumps(s))
+            os.replace(tmp, keep / f"{sid}.json")
+    except OSError:
+        pass
+    d = (s.get("workspace") or {}).get("current_dir") or s.get("cwd") or ""
+    bits = []
+    if s.get("session_name"):
+        bits.append(BOLD + s["session_name"] + OFF)
+    branch = (s.get("worktree") or {}).get("branch") or run(["git", "-C", d, "branch", "--show-current"], timeout=2)
+    bits.append(place(d) + (f" ({branch})" if branch else ""))
+    pr = s.get("pr") or {}
+    if pr.get("number"):
+        bits.append(f"PR #{pr['number']}" + (f" {str(pr['review_state']).lower().replace('_', ' ')}"
+                                             if pr.get("review_state") else ""))
+    if (s.get("model") or {}).get("display_name"):
+        bits.append(s["model"]["display_name"])
+    pct = (s.get("context_window") or {}).get("used_percentage")
+    if pct is not None:
+        text = f"context {round(pct)}%"
+        bits.append((RED if pct >= 80 else YEL if pct >= 60 else "") + text + OFF)
+    print(f"{DIM} · {OFF}".join(bits))
+
+
+def main():
+    CACHE.mkdir(parents=True, exist_ok=True)
+    cmd, args = (sys.argv[1], sys.argv[2:]) if len(sys.argv) > 1 else ("", [])
+    if cmd in ("", "board"):
+        cmd_board() if sys.stdout.isatty() else cmd_list()
+    elif cmd == "ui":
+        ui_open(background="--quiet" in args)
+    elif cmd == "serve":
+        cmd_serve(args)
+    elif cmd == "ready-report":
+        cmd_ready_report()
+    elif cmd == "list":
+        cmd_list("--narrow" in args)
+    elif cmd == "view":
+        cmd_view(args)
+    elif cmd == "side":
+        cmd_side(args[0])
+    elif cmd == "detail":
+        cmd_detail(args[0] if args else "")
+    elif cmd == "_autoview":
+        cmd_autoview()
+    elif cmd == "new":
+        cmd_new(args)
+    elif cmd == "attach":
+        cmd_attach(args)
+    elif cmd == "next":
+        cmd_next()
+    elif cmd == "jump":
+        cmd_jump(args[0] if args else "")
+    elif cmd == "peek":
+        cmd_peek(args[0] if args else "")
+    elif cmd == "files":
+        cmd_files(args)
+    elif cmd == "pane":
+        cmd_pane(args)
+    elif cmd == "shape":
+        print("\n".join(shape(args[0] if args else os.getcwd())))
+        pr = pr_info(git_root(args[0] if args else os.getcwd()), wait=True)
+        if pr:
+            print(f"PR: {paint_pr(pr)}")
+    elif cmd == "ready-pass":
+        cmd_ready_pass(args)
+    elif cmd == "_pr":
+        pr_info(args[0], wait=True)
+    elif cmd == "_gate":
+        cmd_gate()
+    elif cmd == "_status":
+        cmd_status()
+    else:
+        print(__doc__.strip())
+
+
+if __name__ == "__main__":
+    main()

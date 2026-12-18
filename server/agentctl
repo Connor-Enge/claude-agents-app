@@ -1,0 +1,204 @@
+#!/usr/bin/env python3
+"""agentctl: see and steer the Claude Code agents shown in the Agents app, from the command line.
+It talks to the app's local server. Used by the manager session and by the watch.
+
+  agentctl list                      every agent: number, state, folder, how long, what it last said
+  agentctl read <agent> [turns]      its recent conversation
+  agentctl ask <agent>               the question it is asking, with its numbered options
+  agentctl suggest <agent> [--why "…"] [--source "…"] <message>     file a message for the user to approve
+  agentctl send | queue | interrupt <agent> [--with <message number> …] <message>
+                                     (what the user said to the manager is attached word for word by the app; --with adds an earlier message of his)
+  agentctl pick <agent> <number>     answer the question it is asking
+  agentctl start <label> [--in <folder>] [--with <message number>] [<first instruction>]
+                                     (a new agent's first instruction is your line with what the user said under it, word for word)
+  agentctl close <agent>
+  agentctl inbox                     suggestions waiting for a yes
+  agentctl asks                      what is waiting on the user in the manager thread: id, questions, numbered answers
+  agentctl answer <ask id> -n 1 [2 …]     answer its questions by number, in order
+  agentctl answer <ask id> <his words>    or in his own words
+                                     (add --here if the agent runs in VS Code: it is continued in the app first, then answered)
+  agentctl watch                     what is being watched, and when each was last checked
+
+<agent> is its number from `list`, or any part of its name."""
+import json, os, sys, time, urllib.request, urllib.error
+
+KEY = os.environ.get("VIBE_KEY") or os.path.expanduser("~/.claude/vibe/.key")
+BY = os.environ.get("VIBE_BY") or "manager"
+
+def call(path, body=None):
+    try:
+        k = json.load(open(KEY))
+    except (OSError, ValueError):
+        sys.exit("The Agents app isn't running (no server key found). Open the Agents app first.")
+    req = urllib.request.Request(f"http://127.0.0.1:{k['port']}{path}", data=json.dumps(body).encode() if body is not None else None,
+                                 headers={"X-Vibe-Token": k["token"], "Content-Type": "application/json", "Host": f"127.0.0.1:{k['port']}"})
+    try:
+        with urllib.request.urlopen(req, timeout=120) as r:
+            return json.loads(r.read() or b"{}")
+    except urllib.error.HTTPError as e:
+        try:
+            return json.loads(e.read() or b"{}")
+        except ValueError:
+            return {"error": f"The app answered {e.code}."}
+    except (urllib.error.URLError, OSError) as e:
+        sys.exit(f"Couldn't reach the Agents app: {e}")
+
+def ago(ms):
+    m = int(ms / 60000)
+    return "just now" if m < 1 else f"{m} min" if m < 60 else f"{m // 60} h {m % 60} min"
+
+def agents():
+    return call("/api/state")
+
+def find(ref, rows):
+    if ref.isdigit():
+        hit = [a for a in rows if a["pid"] == int(ref)]
+    else:
+        hit = [a for a in rows if ref.lower() in a["title"].lower()]
+        exact = [a for a in hit if a["title"].lower() == ref.lower()]
+        hit = exact if len(exact) == 1 else hit
+    if len(hit) != 1:
+        sys.exit(("No agent matches" if not hit else "More than one agent matches") + f" “{ref}”. Agents: " + "; ".join(f"{a['pid']} {a['title']}" for a in rows))
+    return hit[0]
+
+def done(r):
+    if r.get("error"):
+        sys.exit("Not done: " + r["error"])
+    print(r.get("ok") or "Done.")
+
+def flags(args, names):
+    out = {}
+    while args and args[0] in names and len(args) > 1:
+        out[args[0][2:]] = args[1]
+        args = args[2:]
+    return out, args
+
+def main():
+    args = sys.argv[1:]
+    if not args or args[0] in ("-h", "--help", "help"):
+        return print(__doc__)
+    cmd, args = args[0], args[1:]
+    if cmd == "list":
+        st = agents()
+        for a in st["agents"]:
+            if a.get("helper"):
+                continue
+            state = {"decide": "NEEDS YOUR DECISION", "look": "finished, for the user to look at", "idle": "stopped, nothing new", "working": "working"}.get(a.get("need")) or (
+                "ASKING YOU A QUESTION" if a.get("asking") else ("waiting on the user" if a["group"] == "waiting" else "working"))
+            extra = [x for x in ["manager" if a.get("manager") else "", f"on the {a['plan']} plan" if a.get("plan") else "", "The user handles this one himself" if a.get("off") else "",
+                                 f"{len(a['queue'])} lined up" if a.get("queue") else "", "background command running" if a.get("bg") else ""] if x]
+            print(f"{a['pid']}  {a['title']}\n    {state} for {ago(a['age'])} · {a['place']} · {' · '.join(extra)}")
+            said = " ".join((a.get("now") if a["group"] == "working" else a.get("snippet") or "").split())
+            if said:
+                print("    " + ("doing: " if a["group"] == "working" else "last said: ") + said[:260])
+        ideas = st.get("ideas") or []
+        print(f"\n{len(st['agents'])} agents · {len(ideas)} suggestion(s) waiting for the user's yes")
+    elif cmd == "read":
+        a = find(args[0], agents()["agents"])
+        d = call(f"/api/agent/{a['pid']}?turns={int(args[1]) if len(args) > 1 and args[1].isdigit() else 8}")
+        for t in d.get("turns", []):
+            who = {"you": "YOU", "agent": "AGENT", "note": "NOTE"}.get(t.get("role"), "?")
+            when = time.strftime("%b %d %H:%M", time.localtime(t.get("end") or t.get("at") or 0))
+            text = (t.get("text") or "").strip()
+            print(f"--- {who} · {when}" + (f" · {t['steps']} steps" if t.get("steps") else "") + (" · still working" if t.get("live") else ""))
+            print(text[:3000] + ("\n… (cut)" if len(text) > 3000 else ""))
+    elif cmd == "ask":
+        a = find(args[0], agents()["agents"])
+        k = a.get("ask")
+        if not k:
+            return print("It is not asking anything right now.")
+        print(k["title"])
+        for line in k.get("more") or []:
+            print("  " + line)
+        for o in k["options"]:
+            print(f"  {o['n']}. {o['label']}" + (" [picked]" if o.get("on") else "") + (f"  — {o['about']}" if o.get("about") and o["about"] != o["label"] else ""))
+        print("Answer with: agentctl pick <agent> <number>" + (" (it allows several; pick each, then `agentctl pick <agent> next`)" if k.get("multi") else ""))
+    elif cmd == "suggest":
+        f, rest = flags(args[1:], ("--why", "--source"))
+        if not args or not rest:
+            sys.exit('usage: agentctl suggest <agent> [--why "…"] [--source "…"] <message>')
+        f2, rest = flags(rest, ("--why", "--source"))
+        f.update(f2)
+        done(call("/api/suggest", {"agent": args[0], "text": " ".join(rest), "why": f.get("why", ""), "source": f.get("source", ""), "by": BY}))
+    elif cmd in ("send", "queue", "interrupt"):
+        if len(args) < 2:
+            sys.exit(f"usage: agentctl {cmd} <agent> <message>")
+        a = find(args[0], agents()["agents"])
+        rest, also = args[1:], []
+        while len(rest) >= 2 and rest[0] == "--with":
+            also.append(rest[1])
+            rest = rest[2:]
+        if not rest:
+            sys.exit(f"usage: agentctl {cmd} <agent> [--with <message number>] <message>")
+        done(call("/api/" + cmd, {"pid": a["pid"], "text": " ".join(rest), "by": BY, "said": os.environ.get("VIBE_SAID") or "", "with": also}))
+    elif cmd == "pick":
+        a = find(args[0], agents()["agents"])
+        k = a.get("ask")
+        if not k:
+            sys.exit("It is not asking anything right now.")
+        body = {"pid": a["pid"], "key": k["key"], "by": BY}
+        body.update({"next": True} if args[1:2] == ["next"] else {"n": int(args[1])})
+        done(call("/api/pick", body))
+    elif cmd == "start":
+        f, rest = flags(args[1:], ("--in",))
+        also = []
+        while len(rest) >= 2 and rest[0] == "--with":
+            also.append(rest[1])
+            rest = rest[2:]
+        f2, rest = flags(rest, ("--in",))
+        f.update(f2)
+        done(call("/api/new", {"task": args[0], "folder": os.path.abspath(os.path.expanduser(f["in"])) if f.get("in") else "", "by": BY,
+                               "first": " ".join(rest), "said": os.environ.get("VIBE_SAID") or "", "with": also}))
+    elif cmd == "close":
+        a = find(args[0], agents()["agents"])
+        done(call("/api/end", {"pid": a["pid"], "by": BY}))
+    elif cmd == "inbox":
+        ideas = agents().get("ideas") or []
+        for i in ideas:
+            print(f"- for “{i['agent']}” (from the {i.get('from', 'manager')}, {ago((time.time() - i['at']) * 1000)}): {i['text'][:400]}")
+            if i.get("why") or i.get("source"):
+                print(f"    why: {i.get('why', '')}  source: {i.get('source', '')}")
+        print(f"{len(ideas)} waiting for the user's yes.")
+    elif cmd == "asks":
+        st = agents()
+        open_ = [m for m in st.get("thread") or [] if m.get("kind") == "ask" and m.get("state") == "open"]
+        for m in open_:
+            card = m.get("card") or {}
+            print(f"ask {m['id']} · {m.get('agent')} · {ago((time.time() - m['at']) * 1000)} ago\n    {m['text'][:400]}")
+            if card.get("picker"):
+                print(f"    live multiple-choice question: see `agentctl ask \"{m.get('agent')}\"`, answer with `agentctl pick`")
+            for i, n in enumerate(card.get("needs") or []):
+                if n.get("options"):
+                    print(f"    Q{i + 1}: {n['q']}\n        " + "   ".join(f"{k + 1}) {o['label']}" + (" (suggested)" if k == n.get("pick") else "") for k, o in enumerate(n["options"])))
+        print(f"{len(open_)} waiting on the user.")
+        if st.get("needs"):
+            print("In the app: " + st["needs"]["line"] + ".")
+    elif cmd == "answer":
+        if len(args) < 2 or not args[0].isdigit():
+            sys.exit('usage: agentctl answer <ask id> -n 1 [2 …]   or   agentctl answer <ask id> <his words>')
+        body = {"id": int(args[0]), "by": BY}
+        if "--here" in args:            # the agent runs somewhere the app cannot type into (VS Code): continue it in the app, then answer
+            args = [x for x in args if x != "--here"]
+            body["here"] = True
+        if len(args) < 2:
+            sys.exit("Give the answer after the id.")
+        if args[1] == "-n":
+            nums = [x for x in " ".join(args[2:]).replace(",", " ").split()]
+            if not nums or not all(x.isdigit() for x in nums):
+                sys.exit("After -n give the answer numbers, one per question, like: -n 1 2")
+            body["picks"] = [int(x) for x in nums]
+        else:
+            body["text"] = " ".join(args[1:])
+        done(call("/api/thread-answer", body))
+    elif cmd == "watch":
+        w = agents().get("watch") or {}
+        for r in w.get("rules", []):
+            last = time.strftime("%b %d %H:%M", time.localtime(r["checked"])) if r.get("checked") else "never"
+            print(f"- {r.get('name') or 'unnamed'} ({'on' if r.get('on') else 'off'}, every {r.get('every')} min, last checked {last})\n    Slack: {r.get('slack') or '-'}\n    Meetings: {r.get('meetings') or '-'}\n    Last result: {r.get('note') or '-'}")
+        if not w.get("rules"):
+            print("Nothing is being watched yet. The user sets this up in the app: Settings, Watching.")
+    else:
+        sys.exit(f"Unknown command “{cmd}”. Run `agentctl help`.")
+
+if __name__ == "__main__":
+    main()

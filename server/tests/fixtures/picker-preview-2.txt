@@ -1,0 +1,43 @@
+
+⏺ Write(docs/design-map.md)
+  ⎿  Wrote 153 lines to docs/design-map.md
+      1 # Project Hub: component map and screen plan
+      2
+      3 Written 2026-11-30 for the user. This maps every part of the hub and proposes the screens. It is a plan to react
+         to, not a finished design: screens get designed one at a time, each shown as a rendered preview and approved befo
+        re the next.
+      4
+      5 ## 1. What the hub is, in one line
+      6
+      7 It watches the site and its users through every connection, finds what is worth doing, puts it in front of yo
+        u with evidence, does the work you approve, and proves whether it worked.
+     … +146 lines
+
+⏺ The component map is written to project-hub/docs/design-map.md, covering the twelve screens and the loop they serve.
+  I'll design the first screen next and hold the rest until you approve it. · summary
+
+─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+←  ☒ Home screen  ☒ Navigation  ☐ Work view  ☐ First screen  ✔ Submit  →
+
+│ How should the queue of opportunities (your tickets and what the hub finds) be laid out?
+
+  1. Ranked list, page beside     ┌────────────────────────────────────────────────────────────────┐
+    it (Recommended)              │ +---------+----------+-------------+---------+----------+      │
+❯ 2. Board by stage               │ | TRIAGE  | APPROVED | IN PROGRESS | SHIPPED | MEASURED |      │
+  3. Grouped by focus area        │ | [card]  | [card]   | [card]      | [card]  | [card]   |      │
+                                  │ | [card]  |          | [card]      | [card]  |          |      │
+                                  │ | [card]  |          | [card]      |         |          |      │
+                                  │ +---------+----------+-------------+---------+----------+      │
+                                  └────────────────────────────────────────────────────────────────┘
+
+                                  Notes: press n to add notes
+
+─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Chat about this
+
+Enter to select · ↑/↓ to navigate · n to add notes · Tab to switch questions · Esc to cancel
+
+
+
+
+───────────────────────────────────────────────────────────── Building the new onboarding flow for the site ─

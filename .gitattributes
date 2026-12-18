@@ -1,0 +1,10 @@
+# Everything here runs inside macOS or Linux (WSL), so keep Unix line endings even when the folder
+# is checked out on Windows: a script with Windows line endings fails in bash with "$'\r': command not found".
+* text=auto eol=lf
+# PowerShell files are read by Windows PowerShell; CRLF is its native form.
+*.ps1 text eol=crlf
+*.png binary
+*.ico binary
+*.icns binary
+*.db binary
+*.jpg binary

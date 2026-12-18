@@ -1,0 +1,8 @@
+node_modules/
+dist/
+build/Agents.iconset/
+build/Agents.icns
+build/icon-1024.png
+win-icon.png
+build/Agents.ico
+build/icon-*.png

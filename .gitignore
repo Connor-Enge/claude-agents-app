@@ -1,0 +1,44 @@
+.DS_Store
+__pycache__/
+*.pyc
+node_modules/
+dist/
+app/build/Agents.iconset/
+app/build/Agents.icns
+app/build/icon-1024.png
+brain/shot/profile/
+brain/shot/last-run.log
+
+# Live app files that must never be committed, wherever they turn up.
+# (data/ is committed on purpose; tools/sync_data.py fills it with secrets removed.)
+.key
+*.log
+*.out
+queue.json
+queue-safe-copy-*.json
+ui-server.log
+attachments/
+starts/
+status/
+ready/
+backup-*/
+vibe.bak-*
+brain/work/
+brain/shots/
+brain/show/
+brain/reads.json
+brain/daily/latest.*
+brain/daily/ai-visibility.json
+brain/daily/ai-history.json
+brain/daily/*.before-*
+brain/daily/*.err
+brain/backtest*/results.jsonl
+.data-*/
+config.json
+app/win-icon.png
+app/build/Agents.ico
+app/build/icon-*.png
+
+# never share
+data/
+brain/daily/
